@@ -41,7 +41,12 @@
   const viewMode = ref<ViewMode>('rendered')
 
   export type ViewMode =
-    'rendered' | 'html' | 'text' | 'raw' | 'headers' | 'envelope'
+    | 'rendered'
+    | 'html'
+    | 'text'
+    | 'raw'
+    | 'headers'
+    | 'envelope'
 
   const tabs = computed(() => {
     const tabsList: Tab[] = []
