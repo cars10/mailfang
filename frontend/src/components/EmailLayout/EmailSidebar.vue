@@ -110,7 +110,7 @@
   import Logo from '@/logo.svg'
   import type { EmailCounts } from '@/types/email'
   import { apiClient } from '@/api/client'
-  import VueResizable from 'vue-resizable'
+  import VueResizable from '@/utils/vueResizable'
   import { DEFAULT_SIDEBAR_WIDTH } from '@/stores/MailLayout'
   import EmailSidebarInboxes from './EmailSidebarInboxes.vue'
   import ThemeToggle from '@/components/shared/ThemeToggle/ThemeToggle.vue'
