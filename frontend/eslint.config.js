@@ -5,7 +5,15 @@ import globals from 'globals'
 import typescriptEslint from 'typescript-eslint'
 
 export default typescriptEslint.config(
-  { ignores: ['*.d.ts', '**/coverage', '**/dist', 'tsconfig.app.json', 'tsconfig.node.json'] },
+  {
+    ignores: [
+      '*.d.ts',
+      '**/coverage',
+      '**/dist',
+      'tsconfig.app.json',
+      'tsconfig.node.json',
+    ],
+  },
   {
     extends: [
       eslint.configs.recommended,
