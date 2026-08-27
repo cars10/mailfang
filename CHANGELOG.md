@@ -1,5 +1,9 @@
 # Changelog
 
+## 1.5.0
+
+- automatically open the first email of the current inbox if no email is opened
+
 ## 1.4.0
 
 - always show time in email header
