@@ -116,6 +116,7 @@
   import { DEFAULT_INBOX_WIDTH } from '@/stores/MailLayout'
   import { parseAndDecodeHeaderValues } from '@/utils/emailAddress'
   import { todayTimeOrDate, formatDate } from '@/helpers/date'
+  import { emailRoute } from '@/helpers/emailRoute'
 
   interface Props {
     emails: EmailListRecord[]
@@ -145,11 +146,7 @@
 
   const openMail = (id: string) => {
     const recipient = route.params.recipient as string | undefined
-    if (recipient) {
-      router.push(`/emails/inbox/${encodeURIComponent(recipient)}/email/${id}`)
-    } else {
-      router.push(`/emails/inbox/email/${id}`)
-    }
+    router.push(emailRoute(id, recipient))
   }
 
   const openMailByIndex = (index: number) => {

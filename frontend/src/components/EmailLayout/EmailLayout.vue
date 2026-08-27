@@ -25,11 +25,13 @@
   import EmailList from './EmailList.vue'
   import { useRoute, useRouter } from 'vue-router'
   import { ApiError } from '@/api/client'
+  import { emailRoute } from '@/helpers/emailRoute'
 
   const searchStore = useSearchStore()
   const route = useRoute()
   const router = useRouter()
   const emails = ref<EmailListRecord[]>([])
+  const emailsRecipient = ref<string | undefined>(undefined)
   const counts = ref<EmailCounts>({
     inbox: 0,
     unread: 0,
@@ -67,6 +69,7 @@
       emails.value = append
         ? [...emails.value, ...response.emails]
         : response.emails
+      emailsRecipient.value = recipient
       counts.value = response.counts
       currentPage.value = response.pagination.page
       hasNextPage.value =
@@ -80,6 +83,19 @@
     } finally {
       loading.value = false
     }
+  }
+
+  const openFirstEmailIfNoneSelected = () => {
+    if (route.params.id) return
+    if (loading.value) return
+
+    const recipient = route.params.recipient as string | undefined
+    if (emailsRecipient.value !== recipient) return
+
+    const first = emails.value[0]
+    if (!first) return
+
+    router.replace({ ...emailRoute(first.id, recipient), query: route.query })
   }
 
   const fetchInitialMails = async () => {
@@ -199,6 +215,16 @@
       searchStore.query = ''
       fetchInitialMails()
     }
+  )
+
+  watch(
+    [
+      () => route.params.id,
+      () => route.params.recipient,
+      () => emails.value[0]?.id,
+      loading,
+    ],
+    openFirstEmailIfNoneSelected
   )
 
   watch(

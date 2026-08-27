@@ -8,18 +8,21 @@ import EmailView from './components/EmailContent/EmailView.vue'
 import FullscreenEmailView from './components/EmailContent/FullscreenEmailView.vue'
 import EmailLayout from './components/EmailLayout/EmailLayout.vue'
 import { apiClient } from './api/client'
+import { emailRoute } from './helpers/emailRoute'
 
 const routes = [
   { path: '/', redirect: '/emails/inbox' },
   {
     path: '/emails/inbox',
     component: EmailLayout,
-    children: [{ path: 'email/:id', component: EmailView }],
+    children: [{ name: 'inbox-email', path: 'email/:id', component: EmailView }],
   },
   {
     path: '/emails/inbox/:recipient',
     component: EmailLayout,
-    children: [{ path: 'email/:id', component: EmailView }],
+    children: [
+      { name: 'recipient-email', path: 'email/:id', component: EmailView },
+    ],
   },
   {
     path: '/redirect_first_email',
@@ -32,7 +35,7 @@ const routes = [
       const response = await apiClient.inbox(1)
       const first = response.emails[0]
       if (first) {
-        next({ path: `/emails/inbox/email/${first.id}`, query: to.query })
+        next({ ...emailRoute(first.id), query: to.query })
       } else {
         next({ path: '/emails/inbox' })
       }
