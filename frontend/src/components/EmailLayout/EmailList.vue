@@ -107,7 +107,7 @@
   import { useMailLayoutStore } from '@/stores/MailLayout'
   import { useSearchStore } from '@/stores/Search'
   import { PaperClipIcon, MagnifyingGlassIcon } from '@heroicons/vue/24/outline'
-  import VueResizable from 'vue-resizable'
+  import VueResizable from '@/utils/vueResizable'
   import { useRouter, useRoute } from 'vue-router'
   import type { EmailListRecord } from '@/types/email'
   import TextInput from '@/components/shared/TextInput/TextInput.vue'
