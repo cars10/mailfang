@@ -15,16 +15,16 @@ regex = "1.13"
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 r2d2 = "0.8"
-diesel = { version = "2.3", features = ["sqlite", "chrono", "r2d2", "serde_json", "uuid"] }
-diesel_migrations = { version = "2.3", features = ["sqlite"] }
-libsqlite3-sys = { version = "0.38", features = ["bundled"] }
-tokio = { version = "1.53", features = ["rt-multi-thread", "macros", "net", "io-util", "sync", "signal"] }
+diesel = { version = "2.4", features = ["sqlite", "chrono", "r2d2", "serde_json", "uuid"] }
+diesel_migrations = { version = "2.4", features = ["sqlite"] }
+libsqlite3-sys = { version = "0.40", features = ["bundled"] }
+tokio = { version = "1.54", features = ["rt-multi-thread", "macros", "net", "io-util", "sync", "signal"] }
 socket2 = { version = "0.6", features = ["all"] }
 tokio-util = { version = "0.7", features = ["codec"] }
-tower-http = { version = "0.6", features = ["fs", "trace", "compression-gzip", "timeout"] }
-mail-parser = "0.11"
+tower-http = { version = "0.7", features = ["fs", "trace", "compression-gzip", "timeout"] }
+mail-parser = "1.0"
 smtp-proto = "0.2"
-uuid = { version = "1.26", features = ["v4"] }
+uuid = { version = "1.29", features = ["v4"] }
 base64 = "0.23"
 md5 = "0.8"
 rand = "0.10"

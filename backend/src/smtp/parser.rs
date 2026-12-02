@@ -1,5 +1,5 @@
 use chrono::{DateTime, Utc};
-use mail_parser::{MessageParser, MimeHeaders, PartType};
+use mail_parser::{MessageParser, PartKind, PartRole};
 use tracing::warn;
 use uuid::Uuid;
 
@@ -58,22 +58,23 @@ impl From<RawEmail> for Email {
         match MessageParser::default().parse(&raw.data) {
             Some(message) => {
                 email.headers = message
-                    .headers_raw()
-                    .map(|(name, value)| (name.to_string(), value.to_string()))
+                    .headers()
+                    .iter()
+                    .filter_map(|header| {
+                        let value = std::str::from_utf8(header.raw_value()).ok()?;
+                        Some((header.name().as_str().to_string(), value.to_string()))
+                    })
                     .collect();
                 email.body_text = message
                     .body_text(0)
                     .map(|s| s.to_string())
                     .unwrap_or_default();
                 email.body_html = message
-                    .html_part(0)
-                    .filter(|part| {
-                        // Only use if it's actually text/html content type
-                        part.content_type()
-                            .map(|ct| ct.ctype() == "text" && ct.subtype() == Some("html"))
-                            .unwrap_or(false)
-                    })
-                    .and_then(|_| message.body_html(0))
+                    .html_body()
+                    .next()
+                    // Only use if it's actually text/html content type
+                    .filter(|part| part.is_content_type("text", "html"))
+                    .and_then(|part| part.text())
                     .map(|s| s.to_string())
                     .unwrap_or_default();
                 email.attachments = collect_attachments(&message);
@@ -91,7 +92,7 @@ impl From<RawEmail> for Email {
     }
 }
 
-fn format_content_type(content_type: Option<&mail_parser::ContentType<'_>>) -> Option<String> {
+fn format_content_type(content_type: Option<mail_parser::ContentType<'_>>) -> Option<String> {
     content_type.map(|ct| {
         if let Some(subtype) = ct.subtype() {
             format!("{}/{}", ct.ctype(), subtype)
@@ -104,7 +105,13 @@ fn format_content_type(content_type: Option<&mail_parser::ContentType<'_>>) -> O
 fn collect_attachments(message: &mail_parser::Message<'_>) -> Vec<EmailAttachment> {
     let mut attachments = Vec::new();
 
-    for attachment in message.attachments() {
+    // mail-parser 1.0 no longer lists inline media shown in both bodies (cid: images) or parts in
+    // no list as attachments; keep them so no content is hidden from the user
+    let parts = message.root().parts().filter(|part| {
+        part.is_attachment() || matches!(part.role(), PartRole::MediaBody | PartRole::Dropped)
+    });
+
+    for attachment in parts {
         let filename = attachment.attachment_name().map(|s| s.to_string());
 
         let content_id = attachment.content_id().map(|cid| {
@@ -113,12 +120,14 @@ fn collect_attachments(message: &mail_parser::Message<'_>) -> Vec<EmailAttachmen
                 .to_string()
         });
 
-        let data = match &attachment.body {
-            PartType::Binary(data) | PartType::InlineBinary(data) => data.to_vec(),
-            PartType::Text(text) => text.as_bytes().to_vec(),
-            PartType::Html(html) => html.as_bytes().to_vec(),
-            PartType::Message(msg) => msg.raw_message().to_vec(),
-            PartType::Multipart(_) => Vec::new(),
+        let data = match attachment.kind() {
+            PartKind::Binary | PartKind::InlineBinary => attachment.decoded().into_owned(),
+            PartKind::Text | PartKind::Html => attachment
+                .text()
+                .map(|text| text.into_owned().into_bytes())
+                .unwrap_or_default(),
+            PartKind::Message(msg) => msg.raw().to_vec(),
+            PartKind::Multipart => Vec::new(),
         };
 
         let content_type = format_content_type(attachment.content_type());
@@ -185,6 +194,30 @@ Attachment body\r\n\
         assert_eq!(attachment.content_type.as_deref(), Some("text/plain"));
         assert_eq!(attachment.data, b"Attachment body");
         assert!(details.message_id.is_none());
+    }
+
+    #[test]
+    fn keeps_inline_cid_image_as_attachment() {
+        let raw = "\
+Content-Type: multipart/related; boundary=\"B\"\r\n\
+\r\n\
+--B\r\n\
+Content-Type: text/html\r\n\
+\r\n\
+<img src=\"cid:logo\">\r\n\
+--B\r\n\
+Content-Type: image/png\r\n\
+Content-ID: <logo>\r\n\
+Content-Disposition: inline\r\n\
+Content-Transfer-Encoding: base64\r\n\
+\r\n\
+aGk=\r\n\
+--B--\r\n";
+        let email = parse(raw);
+        assert!(email.body_html.contains("cid:logo"));
+        assert_eq!(email.attachments.len(), 1);
+        assert_eq!(email.attachments[0].content_id.as_deref(), Some("logo"));
+        assert_eq!(email.attachments[0].data, b"hi");
     }
 
     #[test]
