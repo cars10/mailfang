@@ -1,6 +1,10 @@
 <template>
   <div class="h-full">
-    <iframe :src="renderedUrl" class="border-0 h-full w-full"></iframe>
+    <iframe
+      :src="renderedUrl"
+      sandbox="allow-same-origin allow-popups allow-popups-to-escape-sandbox"
+      class="border-0 h-full w-full"
+    ></iframe>
   </div>
 </template>
 

@@ -1,116 +1,165 @@
 use crate::{
     compression,
-    db::{DbConnection, DbError},
+    db::{DbConnection, DbError, EmailListRecord},
     html,
     models::{Attachment, Email, Header},
     schema, smtp,
 };
 use chrono::Utc;
 use diesel::prelude::*;
-use std::collections::HashMap;
+use regex::{Captures, Regex};
+use std::collections::{HashMap, HashSet};
+use std::sync::LazyLock;
 use uuid::Uuid;
 
-pub fn save_email(conn: &mut DbConnection, message: &smtp::Email) -> Result<String, DbError> {
-    conn.transaction::<_, DbError, _>(|conn| {
-        let attachment_ids = generate_attachment_ids(&message.attachments);
-        let rendered_body_html =
-            process_html_body(&message.body_html, &message.attachments, &attachment_ids);
-        let now = Utc::now().naive_utc();
-        let new_email = create_email_record(message, rendered_body_html, now)?;
+static CID_SRC_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r#"(?i)src\s*=\s*(["']?)cid:([^"'\s>]+)"#).unwrap());
+static BASE_TAG_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i)<base[^>]*>").unwrap());
 
+/// Rows per multi-row INSERT, well below SQLite's bound-variable limit.
+const INSERT_CHUNK: usize = 500;
+
+/// Stores the email and returns its list representation for broadcasting.
+pub fn save_email(
+    conn: &mut DbConnection,
+    message: &smtp::Email,
+) -> Result<EmailListRecord, DbError> {
+    // CPU-heavy work (regex, compression) happens before the write transaction.
+    let now = Utc::now().naive_utc();
+    let email_id = message.id.to_string();
+    let attachments = build_attachments(&email_id, &message.attachments, now)?;
+    let rendered_body_html = process_html_body(&message.body_html, &attachments);
+    let new_email = create_email_record(message, rendered_body_html, now)?;
+    let headers: Vec<Header> = message
+        .headers
+        .iter()
+        .map(|(name, value)| Header {
+            id: Uuid::new_v4().to_string(),
+            email_id: email_id.clone(),
+            name: name.clone(),
+            value: value.clone(),
+            created_at: now,
+        })
+        .collect();
+    // Duplicate RCPT TO would violate the (email_id, recipient_id) primary key.
+    let mut seen = HashSet::new();
+    let recipients: Vec<&str> = message
+        .to
+        .iter()
+        .map(String::as_str)
+        .filter(|r| !r.trim().is_empty() && seen.insert(*r))
+        .collect();
+
+    conn.transaction::<_, DbError, _>(|conn| {
         diesel::insert_into(schema::emails::table)
             .values(&new_email)
             .execute(conn)?;
+        for recipient in &recipients {
+            let recipient_id = get_or_create_recipient(conn, recipient)?;
+            link_recipient_to_email(conn, &email_id, &recipient_id)?;
+        }
+        for chunk in attachments.chunks(INSERT_CHUNK) {
+            diesel::insert_into(schema::attachments::table)
+                .values(chunk)
+                .execute(conn)?;
+        }
+        for chunk in headers.chunks(INSERT_CHUNK) {
+            diesel::insert_into(schema::headers::table)
+                .values(chunk)
+                .execute(conn)?;
+        }
+        Ok(())
+    })?;
 
-        save_recipients(conn, &new_email.id, &message.to)?;
-        save_attachments(
-            conn,
-            &new_email.id,
-            &message.attachments,
-            &attachment_ids,
-            now,
-        )?;
-        save_headers(conn, &new_email.id, &message.headers, now)?;
+    let to_header: Vec<String> = message
+        .headers
+        .iter()
+        .filter(|(name, _)| name == "To")
+        .map(|(_, value)| value.clone())
+        .collect();
 
-        Ok(new_email.id)
+    Ok(EmailListRecord {
+        id: email_id,
+        subject: new_email.subject,
+        date: new_email.date,
+        created_at: now,
+        envelope_from: new_email.envelope_from,
+        read: false,
+        has_attachments: new_email.has_attachments,
+        recipients: recipients.into_iter().map(String::from).collect(),
+        to_header: (!to_header.is_empty()).then_some(to_header),
     })
 }
 
-fn generate_attachment_ids(attachments: &[smtp::EmailAttachment]) -> Vec<String> {
+fn build_attachments(
+    email_id: &str,
+    attachments: &[smtp::EmailAttachment],
+    now: chrono::NaiveDateTime,
+) -> Result<Vec<Attachment>, DbError> {
     attachments
         .iter()
-        .map(|_| Uuid::new_v4().to_string())
+        .map(|attachment| {
+            Ok(Attachment {
+                id: Uuid::new_v4().to_string(),
+                email_id: email_id.to_string(),
+                filename: attachment.filename.clone(),
+                content_type: attachment.content_type.clone(),
+                compressed_data: compression::compress(&attachment.data)?,
+                size: (attachment.data.len().min(i32::MAX as usize)) as i32,
+                content_id: attachment.content_id.clone(),
+                disposition: attachment.disposition.clone(),
+                created_at: now,
+            })
+        })
         .collect()
 }
 
-fn process_html_body(
-    body_html: &str,
-    attachments: &[smtp::EmailAttachment],
-    attachment_ids: &[String],
-) -> Option<String> {
+fn process_html_body(body_html: &str, attachments: &[Attachment]) -> Option<String> {
     if body_html.is_empty() {
         return None;
     }
 
-    let cid_map = build_cid_map(attachments, attachment_ids);
-    let mut processed_html = if cid_map.is_empty() {
+    let cid_map = build_cid_map(attachments);
+    let processed_html = if cid_map.is_empty() {
         body_html.to_string()
     } else {
-        use regex::Regex;
-        let re = Regex::new(r#"(?i)src\s*=\s*(["']?)cid:([^"'\s>]+)"#).unwrap();
-        re.replace_all(body_html, |caps: &regex::Captures| {
-            let quote = caps.get(1).map(|m| m.as_str()).unwrap_or("");
-            let cid = caps.get(2).map(|m| m.as_str()).unwrap_or("");
-            let cid_clean = cid.trim_start_matches('<').trim_end_matches('>');
+        CID_SRC_RE
+            .replace_all(body_html, |caps: &Captures| {
+                let quote = &caps[1];
+                let cid = &caps[2];
+                let cid_clean = cid.trim_start_matches('<').trim_end_matches('>');
 
-            if let Some(attachment_url) = cid_map.get(cid_clean) {
-                format!("src={}{}{}", quote, attachment_url, quote)
-            } else if let Some(attachment_url) = cid_map.get(cid) {
-                format!("src={}{}{}", quote, attachment_url, quote)
-            } else {
-                caps.get(0)
-                    .map(|m| m.as_str().to_string())
-                    .unwrap_or_default()
-            }
-        })
-        .to_string()
+                match cid_map.get(cid_clean).or_else(|| cid_map.get(cid)) {
+                    Some(url) => format!("src={quote}{url}{quote}"),
+                    None => caps[0].to_string(),
+                }
+            })
+            .into_owned()
     };
 
-    processed_html = html::normalize_html_document(&processed_html);
-    processed_html = add_base_tag(&processed_html);
-
-    Some(processed_html)
+    Some(add_base_tag(&html::normalize_html_document(
+        &processed_html,
+    )))
 }
 
 fn add_base_tag(html: &str) -> String {
-    use regex::{Captures, Regex};
-
     let base_tag = "<base target=\"_blank\">";
-    let base_regex = Regex::new(r"(?i)<base[^>]*>").unwrap();
 
-    if base_regex.is_match(html) {
-        return base_regex
-            .replace(html, |_caps: &Captures| base_tag)
-            .to_string();
+    if BASE_TAG_RE.is_match(html) {
+        return BASE_TAG_RE.replace(html, base_tag).into_owned();
     }
 
     html::insert_into_head(html, base_tag)
 }
 
-fn build_cid_map(
-    attachments: &[smtp::EmailAttachment],
-    attachment_ids: &[String],
-) -> HashMap<String, String> {
+fn build_cid_map(attachments: &[Attachment]) -> HashMap<String, String> {
     let mut cid_map = HashMap::new();
 
-    for (att, id) in attachments.iter().zip(attachment_ids.iter()) {
+    for att in attachments {
         if let Some(ref cid) = att.content_id {
-            let attachment_url = format!("/api/attachments/{}", id);
-            let cid_clean = cid
-                .trim_start_matches('<')
-                .trim_end_matches('>')
-                .to_string();
-            cid_map.insert(cid_clean.clone(), attachment_url.clone());
+            let attachment_url = format!("/api/attachments/{}", att.id);
+            let cid_clean = cid.trim_start_matches('<').trim_end_matches('>');
+            cid_map.insert(cid_clean.to_string(), attachment_url.clone());
             if cid.starts_with('<') && cid.ends_with('>') {
                 cid_map.insert(cid.clone(), attachment_url);
             }
@@ -125,7 +174,6 @@ fn create_email_record(
     rendered_body_html: Option<String>,
     now: chrono::NaiveDateTime,
 ) -> Result<Email, DbError> {
-    let compressed_data = compression::compress(message.data.as_bytes())?;
     Ok(Email {
         id: message.id.to_string(),
         message_id: message.message_id.clone(),
@@ -133,7 +181,7 @@ fn create_email_record(
         date: message.date.map(|d| d.naive_utc()),
         envelope_from: message.from.clone(),
         size: (message.size.min(i32::MAX as u64)) as i32,
-        compressed_data,
+        compressed_data: compression::compress(&message.data)?,
         body_text: Some(message.body_text.clone()),
         body_html: Some(message.body_html.clone()),
         rendered_body_html,
@@ -143,42 +191,19 @@ fn create_email_record(
     })
 }
 
-fn save_recipients(
-    conn: &mut DbConnection,
-    email_id: &str,
-    recipient_emails: &[String],
-) -> Result<(), DbError> {
-    for recipient_email in recipient_emails {
-        if recipient_email.trim().is_empty() {
-            continue;
-        }
-
-        let recipient_id = get_or_create_recipient(conn, recipient_email)?;
-        link_recipient_to_email(conn, email_id, &recipient_id)?;
-    }
-
-    Ok(())
-}
-
 fn get_or_create_recipient(conn: &mut DbConnection, email: &str) -> Result<String, DbError> {
-    match schema::envelope_recipients::table
+    diesel::insert_or_ignore_into(schema::envelope_recipients::table)
+        .values((
+            schema::envelope_recipients::id.eq(Uuid::new_v4().to_string()),
+            schema::envelope_recipients::email.eq(email),
+            schema::envelope_recipients::email_count.eq(0),
+        ))
+        .execute(conn)?;
+
+    Ok(schema::envelope_recipients::table
         .filter(schema::envelope_recipients::email.eq(email))
         .select(schema::envelope_recipients::id)
-        .first::<String>(conn)
-    {
-        Ok(id) => Ok(id),
-        Err(_) => {
-            let new_id = Uuid::new_v4().to_string();
-            diesel::insert_into(schema::envelope_recipients::table)
-                .values((
-                    schema::envelope_recipients::id.eq(&new_id),
-                    schema::envelope_recipients::email.eq(email),
-                    schema::envelope_recipients::email_count.eq(0),
-                ))
-                .execute(conn)?;
-            Ok(new_id)
-        }
-    }
+        .first::<String>(conn)?)
 }
 
 fn link_recipient_to_email(
@@ -200,67 +225,6 @@ fn link_recipient_to_email(
         diesel::dsl::sql::<diesel::sql_types::Integer>("email_count + 1"),
     ))
     .execute(conn)?;
-
-    Ok(())
-}
-
-fn save_headers(
-    conn: &mut DbConnection,
-    email_id: &str,
-    headers: &Option<serde_json::Value>,
-    now: chrono::NaiveDateTime,
-) -> Result<(), DbError> {
-    if let Some(headers_obj) = headers {
-        if let Some(headers_map) = headers_obj.as_object() {
-            for (header_name, header_values) in headers_map {
-                if let Some(values_array) = header_values.as_array() {
-                    for value in values_array {
-                        if let Some(header_value) = value.as_str() {
-                            let header_id = Uuid::new_v4().to_string();
-                            let new_header = Header {
-                                id: header_id,
-                                email_id: email_id.to_string(),
-                                name: header_name.clone(),
-                                value: header_value.to_string(),
-                                created_at: now,
-                            };
-                            diesel::insert_into(schema::headers::table)
-                                .values(&new_header)
-                                .execute(conn)?;
-                        }
-                    }
-                }
-            }
-        }
-    }
-    Ok(())
-}
-
-fn save_attachments(
-    conn: &mut DbConnection,
-    email_id: &str,
-    attachments: &[smtp::EmailAttachment],
-    attachment_ids: &[String],
-    now: chrono::NaiveDateTime,
-) -> Result<(), DbError> {
-    for (attachment, attachment_id) in attachments.iter().zip(attachment_ids.iter()) {
-        let compressed_data = compression::compress(&attachment.data)?;
-
-        let new_attachment = Attachment {
-            id: attachment_id.clone(),
-            email_id: email_id.to_string(),
-            filename: attachment.filename.clone(),
-            content_type: attachment.content_type.clone(),
-            compressed_data,
-            size: (attachment.data.len().min(i32::MAX as usize)) as i32,
-            content_id: attachment.content_id.clone(),
-            disposition: attachment.disposition.clone(),
-            created_at: now,
-        };
-        diesel::insert_into(schema::attachments::table)
-            .values(&new_attachment)
-            .execute(conn)?;
-    }
 
     Ok(())
 }

@@ -1,5 +1,5 @@
 mod parser;
 mod server;
 
-pub use parser::EmailAttachment;
-pub use server::{Email, Result, SmtpError, SmtpServer};
+pub use parser::{Email, EmailAttachment, RawEmail};
+pub use server::{Result, SmtpError, SmtpServer};

@@ -54,6 +54,7 @@
           <div
             v-for="mail in emails"
             :key="mail.id"
+            v-memo="[mail, route.params.id === mail.id]"
             :class="`border-l-4 ${route.params.id === mail.id ? 'border-l-primary' : 'border-l-transparent'} p-2 gap-4 hover:cursor-pointer hover:bg-app-gray-100 w-full rounded-sm`"
             @click="openMail(mail.id)"
           >

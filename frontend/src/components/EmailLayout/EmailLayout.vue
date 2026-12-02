@@ -26,6 +26,7 @@
   import { useRoute, useRouter } from 'vue-router'
   import { ApiError } from '@/api/client'
   import { emailRoute } from '@/helpers/emailRoute'
+  import { debounce } from '@/utils/debounce'
 
   const searchStore = useSearchStore()
   const route = useRoute()
@@ -40,7 +41,8 @@
   const loading = ref(false)
   const currentPage = ref(1)
   const hasNextPage = ref(false)
-  let searchTimeout: number | null = null
+  // Responses from superseded requests (older search, other inbox) are dropped.
+  let latestRequest = 0
 
   const reducedMode = computed(() => {
     const searchParams = new URLSearchParams(window.location.search)
@@ -55,9 +57,12 @@
     }
   }
 
-  const fetchEmails = async (page: number, append: boolean) => {
-    if (loading.value) return
+  const fetchSidebarDebounced = debounce(fetchSidebar, 300)
 
+  const fetchEmails = async (page: number, append: boolean) => {
+    if (append && loading.value) return
+
+    const request = ++latestRequest
     loading.value = true
     const search = searchStore.query.trim()
     const recipient = route.params.recipient as string | undefined
@@ -66,6 +71,7 @@
       const response = recipient
         ? await apiClient.inboxByRecipient(recipient, page, search)
         : await apiClient.inbox(page, search)
+      if (request !== latestRequest) return
       emails.value = append
         ? [...emails.value, ...response.emails]
         : response.emails
@@ -75,13 +81,14 @@
       hasNextPage.value =
         response.pagination.page < response.pagination.total_pages
     } catch (err) {
+      if (request !== latestRequest) return
       if (recipient && err instanceof ApiError && err.status === 404) {
         router.replace({ path: '/emails/inbox', query: route.query })
         return
       }
       console.error('Failed to fetch emails:', err)
     } finally {
-      loading.value = false
+      if (request === latestRequest) loading.value = false
     }
   }
 
@@ -109,44 +116,45 @@
     await fetchEmails(nextPage, true)
   }
 
-  const handleNewMail = async (
-    email: EmailListRecord,
-    recipients?: string[]
-  ) => {
-    const existingIds = new Set(emails.value.map(e => e.id))
-    if (existingIds.has(email.id)) return
+  // New mails that arrived while a search is active; checked in one batch.
+  const pendingSearchMails: EmailListRecord[] = []
+
+  // shortcut: only page 1 of the search is checked, so in a burst of more than
+  // one page of matching mails the older ones appear only after a refetch.
+  const checkPendingSearchMails = debounce(async () => {
+    const pending = pendingSearchMails.splice(0)
+    const recipient = route.params.recipient as string | undefined
+    const search = searchStore.query.trim()
+    try {
+      const response = recipient
+        ? await apiClient.inboxByRecipient(recipient, 1, search)
+        : await apiClient.inbox(1, search)
+      const matching = new Set(response.emails.map(e => e.id))
+      const added = pending
+        .filter(
+          e => matching.has(e.id) && !emails.value.some(x => x.id === e.id)
+        )
+        .reverse()
+      if (added.length) emails.value = [...added, ...emails.value]
+      counts.value = response.counts
+    } catch (err) {
+      console.error('Failed to check new mails against search:', err)
+    }
+  }, 300)
+
+  const handleNewMail = (email: EmailListRecord, recipients?: string[]) => {
+    if (emails.value.some(e => e.id === email.id)) return
+
+    if (searchStore.query.trim()) {
+      pendingSearchMails.push(email)
+      checkPendingSearchMails()
+      return
+    }
+
+    fetchSidebarDebounced()
 
     const currentRecipient = route.params.recipient as string | undefined
-
-    if (searchStore.query) {
-      const search = searchStore.query.trim()
-      try {
-        const response = currentRecipient
-          ? await apiClient.inboxByRecipient(currentRecipient, 1, search)
-          : await apiClient.inbox(1, search)
-
-        const emailInResults = response.emails.some(e => e.id === email.id)
-
-        if (emailInResults) {
-          emails.value = [email, ...emails.value]
-        }
-
-        counts.value = response.counts
-      } catch (err) {
-        console.error('Failed to check', err)
-      }
-
-      return
-    } else {
-      fetchSidebar()
-    }
-
-    if (!currentRecipient) {
-      emails.value = [email, ...emails.value]
-      return
-    }
-
-    if (recipients && recipients.includes(currentRecipient)) {
+    if (!currentRecipient || recipients?.includes(currentRecipient)) {
       emails.value = [email, ...emails.value]
     }
   }
@@ -160,7 +168,7 @@
   }
 
   const handleEmailDeleted = (emailId: string) => {
-    fetchSidebar()
+    fetchSidebarDebounced()
 
     const index = emails.value.findIndex(e => e.id === emailId)
     if (index !== -1) emails.value.splice(index, 1)
@@ -170,8 +178,14 @@
     fetchInitialMails()
 
     if (!reducedMode.value) {
+      let connectedBefore = false
       useWebSocket(
         {
+          // Events sent while disconnected are lost, so resync after a reconnect.
+          onOpen: () => {
+            if (connectedBefore) fetchInitialMails()
+            connectedBefore = true
+          },
           onMessage: event => {
             try {
               const message = JSON.parse(event.data)
@@ -197,16 +211,11 @@
     }
   })
 
+  const fetchInitialMailsDebounced = debounce(fetchInitialMails, 300)
+
   watch(
     () => searchStore.query,
-    () => {
-      if (searchTimeout) {
-        clearTimeout(searchTimeout)
-      }
-      searchTimeout = setTimeout(() => {
-        fetchInitialMails()
-      }, 300)
-    }
+    () => fetchInitialMailsDebounced()
   )
 
   watch(

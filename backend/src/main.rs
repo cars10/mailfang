@@ -38,8 +38,7 @@ impl diesel::r2d2::CustomizeConnection<SqliteConnection, diesel::r2d2::Error>
 }
 
 fn sqlite_global_setup(url: &str) -> Result<(), io::Error> {
-    let mut conn =
-        SqliteConnection::establish(url).map_err(|e| io::Error::new(io::ErrorKind::Other, e))?;
+    let mut conn = SqliteConnection::establish(url).map_err(io::Error::other)?;
 
     let global_queries = [
         "PRAGMA journal_mode = WAL;",
@@ -49,8 +48,7 @@ fn sqlite_global_setup(url: &str) -> Result<(), io::Error> {
     ];
 
     for query in global_queries {
-        conn.batch_execute(query)
-            .map_err(|e| io::Error::new(io::ErrorKind::Other, e))?;
+        conn.batch_execute(query).map_err(io::Error::other)?;
     }
 
     Ok(())
@@ -69,12 +67,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     let db_for_smtp = db.clone();
     let broadcast_for_smtp = broadcast_tx.clone();
-    let smtp_on_receive = move |message: &smtp::Email| {
-        handle_new_email(
-            db_for_smtp.clone(),
-            broadcast_for_smtp.clone(),
-            message.clone(),
-        );
+    let smtp_on_receive = move |message: smtp::RawEmail| {
+        handle_new_email(db_for_smtp.clone(), broadcast_for_smtp.clone(), message);
     };
 
     let smtp_server = smtp::SmtpServer::new(smtp_addr)
@@ -86,7 +80,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         smtp_result = smtp_server.run() => {
             smtp_result?;
         }
-        web_result = web::run(web_addr, db, broadcast_tx) => {
+        web_result = web::run(web_addr, db, broadcast_tx, config.demo_mode) => {
             web_result?;
         }
         _ = shutdown_signal() => {
@@ -161,16 +155,14 @@ async fn setup_database(config: &config::Config) -> Result<db::DbPool, io::Error
         .max_size(5)
         .connection_customizer(Box::new(ConnectionOptions))
         .build(manager)
-        .map_err(|e| io::Error::new(io::ErrorKind::Other, e))?;
+        .map_err(io::Error::other)?;
 
     info!(component = "main", "Database connected");
 
     // Run database migrations
-    let mut conn = pool
-        .get()
-        .map_err(|e| io::Error::new(io::ErrorKind::Other, e))?;
+    let mut conn = pool.get().map_err(io::Error::other)?;
     conn.run_pending_migrations(MIGRATIONS)
-        .map_err(|e| io::Error::new(io::ErrorKind::Other, e))?;
+        .map_err(io::Error::other)?;
     info!(component = "main", "Database migrations completed");
 
     Ok(Arc::new(pool))
@@ -200,10 +192,10 @@ fn create_sqlite_db_file(database_url: &str) -> io::Result<()> {
 
     let path = Path::new(path_str);
 
-    if let Some(parent) = path.parent() {
-        if !parent.as_os_str().is_empty() {
-            fs::create_dir_all(parent)?;
-        }
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        fs::create_dir_all(parent)?;
     }
 
     // create the file if missing
@@ -220,48 +212,30 @@ fn create_sqlite_db_file(database_url: &str) -> io::Result<()> {
 fn handle_new_email(
     db: db::DbPool,
     broadcast: broadcast::Sender<web::ws::WebSocketMessage>,
-    message: smtp::Email,
+    message: smtp::RawEmail,
 ) {
     tokio::spawn(async move {
-        let db_clone = db.clone();
-        let message_clone = message.clone();
-        let email_id_result = tokio::task::spawn_blocking(move || {
-            let mut conn = db_clone.get().map_err(|e| {
-                diesel::result::Error::DatabaseError(
-                    diesel::result::DatabaseErrorKind::UnableToSendCommand,
-                    Box::new(e.to_string()),
-                )
-            })?;
-            db::save_email::save_email(&mut conn, &message_clone)
-        })
+        // MIME parsing, compression and the DB write are all blocking work.
+        let result = tokio::task::spawn_blocking(
+            move || -> Result<_, Box<dyn std::error::Error + Send + Sync>> {
+                let email = smtp::Email::from(message);
+                let mut conn = db.get()?;
+                Ok(db::save_email::save_email(&mut conn, &email)?)
+            },
+        )
         .await;
 
-        match email_id_result {
-            Ok(Ok(email_id)) => {
-                let db_clone = db.clone();
-                let email_result = tokio::task::spawn_blocking(move || {
-                    let mut conn = db_clone.get().map_err(|e| {
-                        diesel::result::Error::DatabaseError(
-                            diesel::result::DatabaseErrorKind::UnableToSendCommand,
-                            Box::new(e.to_string()),
-                        )
-                    })?;
-                    db::email::get_email(&mut conn, &email_id)
-                })
-                .await;
-
-                if let Ok(Ok(email_record)) = email_result {
-                    let recipients = email_record.recipients.clone();
-                    let email_list_record: db::EmailListRecord = email_record.into();
-                    broadcast
-                        .send(web::ws::WebSocketMessage {
-                            event: web::ws::WebSocketEvent::NewMail,
-                            email: Some(email_list_record),
-                            email_id: None,
-                            recipients: Some(recipients),
-                        })
-                        .ok();
-                }
+        match result {
+            Ok(Ok(record)) => {
+                let recipients = record.recipients.clone();
+                broadcast
+                    .send(web::ws::WebSocketMessage {
+                        event: web::ws::WebSocketEvent::NewMail,
+                        email: Some(record),
+                        email_id: None,
+                        recipients: Some(recipients),
+                    })
+                    .ok();
             }
             Ok(Err(e)) => {
                 error!(

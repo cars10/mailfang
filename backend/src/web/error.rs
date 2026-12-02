@@ -29,7 +29,17 @@ impl IntoResponse for WebError {
 
 impl From<DieselError> for WebError {
     fn from(err: DieselError) -> Self {
+        if let DieselError::NotFound = err {
+            return WebError::NotFound;
+        }
         error!(component = "web", error = %err, "Internal error");
+        WebError::Database(err.to_string())
+    }
+}
+
+impl From<tokio::task::JoinError> for WebError {
+    fn from(err: tokio::task::JoinError) -> Self {
+        error!(component = "web", error = %err, "Blocking task failed");
         WebError::Database(err.to_string())
     }
 }
