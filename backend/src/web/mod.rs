@@ -3,7 +3,7 @@ mod frontend;
 pub mod routes;
 pub mod ws;
 
-use crate::db::{DbPool, ListQuery};
+use crate::db::{DbConnection, DbPool, ListQuery};
 use axum::{Router, http::StatusCode, routing::get};
 use serde::Deserialize;
 use std::net::SocketAddr;
@@ -17,6 +17,19 @@ use ws::BroadcastSender;
 pub struct AppState {
     pool: DbPool,
     broadcast: BroadcastSender,
+    demo_mode: bool,
+}
+
+impl AppState {
+    /// Runs blocking Diesel work off the async runtime.
+    async fn db<T, F>(&self, f: F) -> Result<T, error::WebError>
+    where
+        T: Send + 'static,
+        F: FnOnce(&mut DbConnection) -> Result<T, error::WebError> + Send + 'static,
+    {
+        let pool = self.pool.clone();
+        tokio::task::spawn_blocking(move || f(&mut pool.get()?)).await?
+    }
 }
 
 #[derive(Deserialize)]
@@ -52,8 +65,13 @@ pub async fn run(
     addr: SocketAddr,
     pool: DbPool,
     broadcast: BroadcastSender,
+    demo_mode: bool,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    let app_state = AppState { pool, broadcast };
+    let app_state = AppState {
+        pool,
+        broadcast,
+        demo_mode,
+    };
 
     let app = Router::new()
         .route("/health", get(|| async { StatusCode::OK }))

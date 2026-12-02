@@ -73,7 +73,11 @@
     return tabsList
   })
 
+  // Ignore responses that arrive after a newer request (fast keyboard navigation).
+  let latestRequest = 0
+
   const fetchEmail = async () => {
+    const request = ++latestRequest
     if (!mailId.value) {
       error.value = 'No email ID provided'
       loading.value = false
@@ -83,11 +87,13 @@
     try {
       loading.value = true
       error.value = null
-      email.value = await apiClient.getEmail(mailId.value)
+      const result = await apiClient.getEmail(mailId.value)
+      if (request === latestRequest) email.value = result
     } catch (err: unknown) {
+      if (request !== latestRequest) return
       error.value = err instanceof Error ? err.message : 'Failed to fetch email'
     } finally {
-      loading.value = false
+      if (request === latestRequest) loading.value = false
     }
   }
 

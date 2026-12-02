@@ -2,10 +2,7 @@ use diesel::prelude::*;
 
 use crate::{
     compression,
-    db::{
-        AttachmentPartial, AttachmentRecord, DbConnection, DbError, EmailPartial, EmailRecord,
-        vacuum_database,
-    },
+    db::{AttachmentPartial, AttachmentRecord, DbConnection, DbError, EmailPartial, EmailRecord},
     models::Header,
     schema,
 };
@@ -34,7 +31,7 @@ pub fn get_email(conn: &mut DbConnection, email_id: &str) -> Result<EmailRecord,
     for header in headers {
         grouped_headers
             .entry(header.name)
-            .or_insert_with(Vec::new)
+            .or_default()
             .push(header.value);
     }
 
@@ -83,7 +80,8 @@ pub fn mark_email_read(
 }
 
 pub fn delete_email(conn: &mut DbConnection, email_id: &str) -> Result<usize, DbError> {
-    let affected = conn.transaction::<_, DbError, _>(|conn| {
+    // No VACUUM here: it rewrites the whole file; SQLite reuses freed pages.
+    conn.transaction::<_, DbError, _>(|conn| {
         let recipient_ids: Vec<String> = schema::email_envelope_recipients::table
             .filter(schema::email_envelope_recipients::email_id.eq(email_id))
             .select(schema::email_envelope_recipients::envelope_recipient_id)
@@ -109,13 +107,7 @@ pub fn delete_email(conn: &mut DbConnection, email_id: &str) -> Result<usize, Db
         }
 
         Ok(affected)
-    })?;
-
-    if affected > 0 {
-        vacuum_database(conn).map_err(DbError::from)?;
-    }
-
-    Ok(affected)
+    })
 }
 
 pub fn get_rendered_data(conn: &mut DbConnection, email_id: &str) -> Result<String, DbError> {
@@ -127,18 +119,11 @@ pub fn get_rendered_data(conn: &mut DbConnection, email_id: &str) -> Result<Stri
     data.ok_or_else(|| DbError::Diesel(diesel::result::Error::NotFound))
 }
 
-pub fn get_raw_data(conn: &mut DbConnection, email_id: &str) -> Result<String, DbError> {
+pub fn get_raw_data(conn: &mut DbConnection, email_id: &str) -> Result<Vec<u8>, DbError> {
     let compressed_data = schema::emails::table
         .filter(schema::emails::id.eq(email_id))
         .select(schema::emails::compressed_data)
         .first::<Vec<u8>>(conn)?;
 
-    let decompressed_bytes = compression::decompress(&compressed_data)?;
-    String::from_utf8(decompressed_bytes).map_err(|e| {
-        std::io::Error::new(
-            std::io::ErrorKind::InvalidData,
-            format!("Invalid UTF-8: {}", e),
-        )
-        .into()
-    })
+    Ok(compression::decompress(&compressed_data)?)
 }

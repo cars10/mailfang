@@ -1,5 +1,6 @@
-use super::parser::{EmailAttachment, parse_email_details};
-use chrono::Utc;
+#[cfg(test)]
+use super::parser::Email;
+use super::parser::RawEmail;
 use futures::{SinkExt, StreamExt};
 use rand::RngExt;
 use smtp_proto::Request;
@@ -8,9 +9,11 @@ use std::net::SocketAddr;
 use std::sync::Arc;
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::Semaphore;
-use tokio_util::codec::{Framed, LinesCodec, LinesCodecError};
+use tokio_util::codec::{AnyDelimiterCodec, AnyDelimiterCodecError, Framed};
 use tracing::{error, info};
-use uuid::Uuid;
+
+/// Maximum accepted message size in bytes, advertised via EHLO SIZE.
+const MAX_MESSAGE_SIZE: usize = 26_214_400;
 
 /// Decode base64 string, handling padding issues
 fn base64_decode(input: &str) -> std::result::Result<String, String> {
@@ -25,7 +28,7 @@ fn base64_decode(input: &str) -> std::result::Result<String, String> {
 pub type Result<T> = std::result::Result<T, SmtpError>;
 
 /// Callback function type for handling received emails
-pub type OnReceiveCallback = Arc<dyn Fn(&Email) + Send + Sync>;
+pub type OnReceiveCallback = Arc<dyn Fn(RawEmail) + Send + Sync>;
 
 pub struct SmtpServer {
     addr: SocketAddr,
@@ -48,7 +51,7 @@ impl SmtpServer {
 
     pub fn on_receive<F>(mut self, callback: F) -> Self
     where
-        F: Fn(&Email) + Send + Sync + 'static,
+        F: Fn(RawEmail) + Send + Sync + 'static,
     {
         self.on_receive = Some(Arc::new(callback));
         self
@@ -83,12 +86,11 @@ impl SmtpServer {
 
         loop {
             // Wait for a free slot before accepting; this ensures we never accept more than max_connections
-            let permit = semaphore.clone().acquire_owned().await.map_err(|_| {
-                SmtpError::Io(std::io::Error::new(
-                    std::io::ErrorKind::Other,
-                    "semaphore closed",
-                ))
-            })?;
+            let permit = semaphore
+                .clone()
+                .acquire_owned()
+                .await
+                .map_err(|_| SmtpError::Io(std::io::Error::other("semaphore closed")))?;
 
             let (stream, peer) = listener.accept().await?;
             info!(component = "smtp", peer = %peer, "Connection accepted");
@@ -127,8 +129,11 @@ async fn handle_connection(
     auth_password: Option<String>,
     peer: SocketAddr,
 ) -> Result<()> {
-    let mut framed: Framed<TcpStream, LinesCodec> =
-        Framed::new(stream, LinesCodec::new_with_max_length(26_214_400));
+    // Byte-based lines: message bodies may be 8-bit and not valid UTF-8.
+    let mut framed = Framed::new(
+        stream,
+        AnyDelimiterCodec::new_with_max_length(b"\n".to_vec(), b"\r\n".to_vec(), MAX_MESSAGE_SIZE),
+    );
     framed.send("220 mailfang SMTP ready".to_string()).await?;
 
     let mut session = Session::new(on_receive, auth_username, auth_password, peer);
@@ -136,7 +141,8 @@ async fn handle_connection(
     while let Some(line_result) = framed.next().await {
         match line_result {
             Ok(line) => {
-                match session.process_line(&line) {
+                let line = line.strip_suffix(b"\r").unwrap_or(&line);
+                match session.process_line(line) {
                     Ok(responses) => {
                         for response in responses {
                             if let Err(e) = framed.send(response).await {
@@ -201,8 +207,10 @@ struct Session {
     authenticated: bool,
     mail_from: Option<String>,
     rcpt_to: Vec<String>,
-    buffer: Vec<String>,
-    messages: Vec<Email>,
+    buffer: Vec<u8>,
+    too_large: bool,
+    #[cfg(test)]
+    messages: Vec<RawEmail>,
     quit: bool,
     on_receive: Option<OnReceiveCallback>,
     auth_state: AuthState,
@@ -227,6 +235,8 @@ impl Session {
             mail_from: None,
             rcpt_to: Vec::new(),
             buffer: Vec::new(),
+            too_large: false,
+            #[cfg(test)]
             messages: Vec::new(),
             quit: false,
             on_receive,
@@ -237,11 +247,12 @@ impl Session {
         }
     }
 
-    fn process_line(&mut self, line: &str) -> Result<Vec<String>> {
+    fn process_line(&mut self, line: impl AsRef<[u8]>) -> Result<Vec<String>> {
+        let line = line.as_ref();
         match self.state {
-            SessionState::Command => self.handle_command(line),
             SessionState::Data => self.handle_data(line),
-            SessionState::Auth => self.handle_auth(line),
+            SessionState::Command => self.handle_command(&String::from_utf8_lossy(line)),
+            SessionState::Auth => self.handle_auth(&String::from_utf8_lossy(line)),
         }
     }
 
@@ -266,7 +277,7 @@ impl Session {
                 Ok(vec![
                     format!("250-Hello {}", host),
                     "250-AUTH PLAIN LOGIN CRAM-MD5".into(),
-                    "250 SIZE 26214400".into(),
+                    format!("250 SIZE {MAX_MESSAGE_SIZE}"),
                 ])
             }
             Request::Mail { from } => {
@@ -363,10 +374,10 @@ impl Session {
         }
     }
 
-    fn handle_data(&mut self, line: &str) -> Result<Vec<String>> {
+    fn handle_data(&mut self, line: &[u8]) -> Result<Vec<String>> {
         // RFC 5321 Section 4.1.1.5: RSET can be issued at any time, including during DATA
         // Check if this is a RSET command (though unlikely in data, but for robustness)
-        if line.trim().eq_ignore_ascii_case("RSET") {
+        if line.trim_ascii().eq_ignore_ascii_case(b"RSET") {
             self.reset_transaction();
             self.state = SessionState::Command;
             return Ok(vec!["250 OK".into()]);
@@ -374,57 +385,64 @@ impl Session {
 
         // RFC 5321 Section 4.5.2: Transparency procedure
         // If line is exactly ".", it's the end of mail data indicator
-        // If line starts with "." and has other characters, remove the first "."
-        if line == "." {
-            let data = self.buffer.join("\r\n");
-            let parsed_details = parse_email_details(&data);
+        if line == b"." {
+            self.state = SessionState::Command;
+            if self.too_large {
+                self.reset_transaction();
+                return Ok(vec![
+                    "552 Message size exceeds fixed maximum message size".into(),
+                ]);
+            }
 
-            let message = Email {
-                id: Uuid::new_v4(),
-                message_id: parsed_details.message_id.clone(),
-                subject: parsed_details.subject.clone(),
-                date: parsed_details.date,
-                headers: parsed_details.headers.clone(),
-                from: self.mail_from.clone().unwrap_or_default(),
-                to: self.rcpt_to.clone(),
-                size: data.as_bytes().len() as u64,
-                data: data.clone(),
-                body_text: parsed_details.body_text.clone(),
-                body_html: parsed_details.body_html.clone(),
-                attachments: parsed_details.attachments.clone(),
+            let message = RawEmail {
+                from: self.mail_from.take().unwrap_or_default(),
+                to: std::mem::take(&mut self.rcpt_to),
+                data: std::mem::take(&mut self.buffer),
             };
-            self.messages.push(message.clone());
 
-            // Log email acceptance
             info!(
                 component = "smtp",
                 peer = %self.peer,
                 from = %message.from,
                 to = ?message.to,
-                subject = ?message.subject,
-                size = message.size,
+                size = message.data.len(),
                 "Email accepted"
             );
 
+            #[cfg(test)]
+            self.messages.push(message.clone());
+
             if let Some(ref callback) = self.on_receive {
-                callback(&message);
+                callback(message);
             }
 
             // RFC 5321 Section 4.1.1.4: Clear buffers after successful DATA
-            self.state = SessionState::Command;
             self.reset_transaction();
-            Ok(vec!["250 OK".into()])
-        } else {
-            // RFC 5321 Section 4.5.2: If first character is "." and there are other
-            // characters, delete the first character
-            let processed_line = if line.starts_with('.') && line.len() > 1 {
-                &line[1..]
-            } else {
-                line
-            };
-            self.buffer.push(processed_line.to_string());
-            Ok(vec![])
+            return Ok(vec!["250 OK".into()]);
         }
+
+        if self.too_large {
+            return Ok(vec![]);
+        }
+
+        // RFC 5321 Section 4.5.2: If first character is "." and there are other
+        // characters, delete the first character
+        let line = match line {
+            [b'.', rest @ ..] if !rest.is_empty() => rest,
+            _ => line,
+        };
+        let separator = if self.buffer.is_empty() { 0 } else { 2 };
+        if self.buffer.len() + separator + line.len() > MAX_MESSAGE_SIZE {
+            // Keep reading until "." so the client gets a proper 552, but stop buffering.
+            self.too_large = true;
+            self.buffer = Vec::new();
+            return Ok(vec![]);
+        }
+        if separator > 0 {
+            self.buffer.extend_from_slice(b"\r\n");
+        }
+        self.buffer.extend_from_slice(line);
+        Ok(vec![])
     }
 
     fn should_close(&self) -> bool {
@@ -482,7 +500,7 @@ impl Session {
                         return Ok(vec!["535 Authentication failed".into()]);
                     }
                 };
-                if self.validate_login_auth(&username, &password) {
+                if self.validate_login_auth(username, &password) {
                     self.state = SessionState::Command;
                     self.auth_state = AuthState::None;
                     self.authenticated = true;
@@ -499,7 +517,7 @@ impl Session {
                 }
             }
             AuthState::WaitingForCramMd5Response { challenge } => {
-                if self.validate_cram_md5_auth(line, &challenge) {
+                if self.validate_cram_md5_auth(line, challenge) {
                     self.state = SessionState::Command;
                     self.auth_state = AuthState::None;
                     self.authenticated = true;
@@ -638,16 +656,18 @@ impl Session {
         self.mail_from = None;
         self.rcpt_to.clear();
         self.buffer.clear();
+        self.too_large = false;
     }
 
     #[cfg(test)]
-    fn last_message(&self) -> Option<&Email> {
-        self.messages.last()
+    fn last_message(&self) -> Option<Email> {
+        self.messages.last().cloned().map(Email::from)
     }
 }
 
-#[derive(Debug, Copy, Clone, PartialEq)]
+#[derive(Debug, Copy, Clone, PartialEq, Default)]
 enum SessionState {
+    #[default]
     Command,
     Data,
     Auth,
@@ -662,28 +682,6 @@ enum AuthState {
     WaitingForCramMd5Response { challenge: String },
 }
 
-impl Default for SessionState {
-    fn default() -> Self {
-        SessionState::Command
-    }
-}
-
-#[derive(Debug, Clone)]
-pub struct Email {
-    pub id: Uuid,
-    pub message_id: Option<String>,
-    pub subject: Option<String>,
-    pub date: Option<chrono::DateTime<Utc>>,
-    pub headers: Option<serde_json::Value>,
-    pub from: String,    // SMTP envelope sender (MAIL FROM)
-    pub to: Vec<String>, // SMTP envelope recipients (RCPT TO)
-    pub size: u64,
-    pub data: String,
-    pub body_text: String,
-    pub body_html: String,
-    pub attachments: Vec<EmailAttachment>,
-}
-
 fn ensure(condition: bool, err: &'static str) -> Result<()> {
     if condition {
         Ok(())
@@ -695,7 +693,7 @@ fn ensure(condition: bool, err: &'static str) -> Result<()> {
 #[derive(Debug)]
 pub enum SmtpError {
     Io(std::io::Error),
-    Codec(LinesCodecError),
+    Codec(AnyDelimiterCodecError),
     Protocol(&'static str),
     InvalidAddress,
 }
@@ -719,8 +717,8 @@ impl From<std::io::Error> for SmtpError {
     }
 }
 
-impl From<LinesCodecError> for SmtpError {
-    fn from(value: LinesCodecError) -> Self {
+impl From<AnyDelimiterCodecError> for SmtpError {
+    fn from(value: AnyDelimiterCodecError) -> Self {
         SmtpError::Codec(value)
     }
 }
@@ -729,6 +727,7 @@ impl From<LinesCodecError> for SmtpError {
 mod tests {
     use super::*;
     use base64::Engine;
+    use chrono::Utc;
 
     #[test]
     fn handles_basic_flow() {
@@ -768,8 +767,8 @@ mod tests {
         assert_eq!(stored.from, "sender@example.com");
         assert_eq!(stored.to, vec!["recipient@example.com"]);
         // Email should be stored exactly as sent (no Received header added)
-        assert_eq!(stored.data, "Subject: Hi\r\n\r\nBody line");
-        assert_eq!(stored.size, stored.data.as_bytes().len() as u64);
+        assert_eq!(stored.data, b"Subject: Hi\r\n\r\nBody line");
+        assert_eq!(stored.size, stored.data.len() as u64);
         assert_eq!(stored.body_text, "Body line");
         assert_eq!(stored.body_html, "");
         // Date might be None if not in email, so we just check it's not in the future if present
@@ -861,9 +860,9 @@ mod tests {
             vec!["to@example.com", "cc@example.com", "bcc@example.com"]
         );
 
-        assert!(stored.data.contains("To: to@example.com"));
-        assert!(stored.data.contains("Cc: cc@example.com"));
-        assert!(stored.data.contains("Bcc: bcc@example.com"));
+        assert!(String::from_utf8_lossy(&stored.data).contains("To: to@example.com"));
+        assert!(String::from_utf8_lossy(&stored.data).contains("Cc: cc@example.com"));
+        assert!(String::from_utf8_lossy(&stored.data).contains("Bcc: bcc@example.com"));
         assert_eq!(stored.body_text, "Body text");
     }
 
@@ -949,11 +948,11 @@ mod tests {
         session.process_line("EHLO localhost").unwrap();
 
         // Create base64 encoded credentials: \0user\0pass
-        let credentials = format!("\0user\0pass");
+        let credentials = "\0user\0pass".to_string();
         let encoded = engine.encode(credentials.as_bytes());
 
         let response = session
-            .process_line(&format!("AUTH PLAIN {}", encoded))
+            .process_line(format!("AUTH PLAIN {}", encoded))
             .unwrap();
         assert_eq!(response, vec!["235 Authentication successful"]);
         assert!(session.authenticated);
@@ -984,7 +983,7 @@ mod tests {
         assert_eq!(response, vec!["334 "]);
 
         // Send credentials
-        let credentials = format!("\0user\0pass");
+        let credentials = "\0user\0pass".to_string();
         let encoded = engine.encode(credentials.as_bytes());
         let response = session.process_line(&encoded).unwrap();
         assert_eq!(response, vec!["235 Authentication successful"]);
@@ -1005,10 +1004,10 @@ mod tests {
         session.process_line("EHLO localhost").unwrap();
 
         // Wrong password
-        let credentials = format!("\0user\0wrong");
+        let credentials = "\0user\0wrong".to_string();
         let encoded = engine.encode(credentials.as_bytes());
         let response = session
-            .process_line(&format!("AUTH PLAIN {}", encoded))
+            .process_line(format!("AUTH PLAIN {}", encoded))
             .unwrap();
         assert_eq!(response, vec!["535 Authentication failed"]);
         assert!(!session.authenticated);
@@ -1086,10 +1085,10 @@ mod tests {
         session.process_line("EHLO localhost").unwrap();
 
         // Any credentials should be accepted
-        let credentials = format!("\0anyuser\0anypass");
+        let credentials = "\0anyuser\0anypass".to_string();
         let encoded = engine.encode(credentials.as_bytes());
         let response = session
-            .process_line(&format!("AUTH PLAIN {}", encoded))
+            .process_line(format!("AUTH PLAIN {}", encoded))
             .unwrap();
         assert_eq!(response, vec!["235 Authentication successful"]);
         assert!(session.authenticated);
@@ -1320,11 +1319,11 @@ mod tests {
         assert_eq!(response, vec!["250 OK"]);
 
         let stored = session.last_message().unwrap();
-        assert!(stored.data.contains("This line starts with a dot"));
-        assert!(stored.data.contains("Normal line"));
-        assert!(stored.data.contains(".Double dot becomes single"));
+        assert!(String::from_utf8_lossy(&stored.data).contains("This line starts with a dot"));
+        assert!(String::from_utf8_lossy(&stored.data).contains("Normal line"));
+        assert!(String::from_utf8_lossy(&stored.data).contains(".Double dot becomes single"));
         // Should NOT contain the original ".."
-        assert!(!stored.data.contains("..Double dot becomes single"));
+        assert!(!String::from_utf8_lossy(&stored.data).contains("..Double dot becomes single"));
     }
 
     #[test]
@@ -1480,9 +1479,47 @@ mod tests {
         session.process_line(".").unwrap();
 
         let stored = session.last_message().unwrap();
-        assert!(stored.data.contains(" ")); // Single dot with space becomes just space
-        assert!(stored.data.contains("text")); // .text becomes text
-        assert!(stored.data.contains("..three dots")); // ... becomes ..
-        assert!(stored.data.contains("text.middle")); // Middle dot unchanged
+        assert!(String::from_utf8_lossy(&stored.data).contains(" ")); // Single dot with space becomes just space
+        assert!(String::from_utf8_lossy(&stored.data).contains("text")); // .text becomes text
+        assert!(String::from_utf8_lossy(&stored.data).contains("..three dots")); // ... becomes ..
+        assert!(String::from_utf8_lossy(&stored.data).contains("text.middle")); // Middle dot unchanged
+    }
+
+    #[test]
+    fn rejects_oversized_message_and_recovers() {
+        let peer: SocketAddr = "127.0.0.1:12345".parse().unwrap();
+        let mut session = Session::new(None, None, None, peer);
+        session.process_line("EHLO localhost").unwrap();
+        session.process_line("MAIL FROM:<a@example.com>").unwrap();
+        session.process_line("RCPT TO:<b@example.com>").unwrap();
+        session.process_line("DATA").unwrap();
+        let big = vec![b'x'; MAX_MESSAGE_SIZE / 2 + 1];
+        assert!(session.process_line(&big).unwrap().is_empty());
+        assert!(session.process_line(&big).unwrap().is_empty());
+        assert!(session.buffer.is_empty());
+        assert_eq!(
+            session.process_line(".").unwrap(),
+            vec!["552 Message size exceeds fixed maximum message size"]
+        );
+        assert!(session.last_message().is_none());
+
+        session.process_line("MAIL FROM:<a@example.com>").unwrap();
+        session.process_line("RCPT TO:<b@example.com>").unwrap();
+        session.process_line("DATA").unwrap();
+        session.process_line("Subject: ok").unwrap();
+        assert_eq!(session.process_line(".").unwrap(), vec!["250 OK"]);
+    }
+
+    #[test]
+    fn accepts_non_utf8_data_lines() {
+        let peer: SocketAddr = "127.0.0.1:12345".parse().unwrap();
+        let mut session = Session::new(None, None, None, peer);
+        session.process_line("EHLO localhost").unwrap();
+        session.process_line("MAIL FROM:<a@example.com>").unwrap();
+        session.process_line("RCPT TO:<b@example.com>").unwrap();
+        session.process_line("DATA").unwrap();
+        session.process_line(b"Subject: x\xFF".as_slice()).unwrap();
+        assert_eq!(session.process_line(".").unwrap(), vec!["250 OK"]);
+        assert_eq!(session.last_message().unwrap().data, b"Subject: x\xFF");
     }
 }

@@ -1,5 +1,11 @@
 # Changelog
 
+## 1.6.0
+
+- fix multiple bugs
+- improve performance
+- update dependencies
+
 ## 1.5.0
 
 - automatically open the first email of the current inbox if no email is opened

@@ -57,6 +57,13 @@ pub struct Config {
         help = "SQLite database URL."
     )]
     pub database_url: String,
+
+    #[arg(
+        long,
+        env = "DEMO_MODE",
+        help = "Demo mode: delete requests are acknowledged but nothing is deleted"
+    )]
+    pub demo_mode: bool,
 }
 
 impl Config {

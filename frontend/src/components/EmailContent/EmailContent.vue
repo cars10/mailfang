@@ -46,6 +46,7 @@
           <iframe
             :key="renderedUrl"
             :src="renderedUrl"
+            sandbox="allow-same-origin allow-popups allow-popups-to-escape-sandbox"
             :class="iframeClass"
             :style="iframeStyle"
           ></iframe>

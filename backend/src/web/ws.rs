@@ -50,9 +50,9 @@ async fn handle_socket(socket: axum::extract::ws::WebSocket, state: AppState) {
                             break;
                         }
                     }
-                    Err(_) => {
-                        break;
-                    }
+                    // Slow client missed messages; keep the connection, it will catch up.
+                    Err(broadcast::error::RecvError::Lagged(_)) => continue,
+                    Err(broadcast::error::RecvError::Closed) => break,
                 }
             }
             client_msg = receiver.next() => {

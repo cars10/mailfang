@@ -32,8 +32,15 @@ export function useWebSocket(
   }
 
   const connect = () => {
-    if (ws?.readyState === WebSocket.OPEN) {
+    if (
+      ws?.readyState === WebSocket.OPEN ||
+      ws?.readyState === WebSocket.CONNECTING
+    ) {
       return
+    }
+    if (reconnectTimeout) {
+      clearTimeout(reconnectTimeout)
+      reconnectTimeout = null
     }
 
     const wsUrl = getWebSocketUrl()
@@ -41,10 +48,6 @@ export function useWebSocket(
 
     ws.onopen = () => {
       callbacks.onOpen?.()
-      if (reconnectTimeout) {
-        clearTimeout(reconnectTimeout)
-        reconnectTimeout = null
-      }
     }
 
     ws.onmessage = event => {
@@ -76,6 +79,7 @@ export function useWebSocket(
       reconnectTimeout = null
     }
     if (ws) {
+      ws.onclose = null // an intentional close must not schedule a reconnect
       ws.close()
       ws = null
     }
