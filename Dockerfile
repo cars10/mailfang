@@ -1,5 +1,5 @@
 # Stage 1: Frontend builder
-FROM node:24-alpine AS frontend-builder
+FROM node:26-alpine AS frontend-builder
 
 WORKDIR /app/frontend
 
@@ -13,7 +13,7 @@ RUN npm run build
 
 
 # Stage 2: Build Rust backend
-FROM rust:1.91-alpine AS backend-builder
+FROM rust:1.100-alpine AS backend-builder
 
 RUN apk add --no-cache musl-dev sqlite-dev
 
